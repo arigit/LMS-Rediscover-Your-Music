@@ -4,12 +4,12 @@
     <title lang="EN">Rediscover Releases</title>
   </details>
   <plugins>
-    <plugin name="RediscoverReleases" version="1.1.2" minTarget="8.0.0" maxTarget="*">
+    <plugin name="RediscoverReleases" version="1.2.0" minTarget="8.0.0" maxTarget="*">
       <title lang="EN">Rediscover Releases</title>
       <desc lang="EN">A list of random releases that prefers albums with no recent plays: a Material skin home row, a My Music browse entry and a Don't Stop The Music mix.</desc>
       <category>playlists</category>
-      <url>https://arigit.github.io/LMS-Rediscover-Your-Music/releases/RediscoverReleases-1.1.2.zip</url>
-      <sha>810dca9a6bd0bc2941fbe63da97e4fdbd4357693</sha>
+      <url>https://arigit.github.io/LMS-Rediscover-Your-Music/releases/RediscoverReleases-1.2.0.zip</url>
+      <sha>062dcf48294982c4726b1c3de471d4066ad51840</sha>
       <icon>https://arigit.github.io/LMS-Rediscover-Your-Music/RediscoverReleases/HTML/EN/plugins/RediscoverReleases/html/images/icon_svg.png</icon>
       <link>https://github.com/arigit/LMS-Rediscover-Your-Music</link>
       <creator>arigit</creator>
