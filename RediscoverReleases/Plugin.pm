@@ -50,6 +50,7 @@ sub initPlugin {
 		dstmAlbums      => 1,           # albums added at a time by Don't Stop The Music
 		# state, not settings
 		list            => [],          # album IDs, in display order
+		albumKeys       => {},          # album ID => urlmd5 of one of its tracks, to find it again after a rescan
 		builtAt         => 0,
 		version         => 0,
 	});

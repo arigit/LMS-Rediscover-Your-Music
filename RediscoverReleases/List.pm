@@ -27,6 +27,13 @@ package Plugins::RediscoverReleases::List;
 # is removed. The cleanup runs at most every CLEANUP_DELAY seconds while albums are marked (then Material is told
 # to refresh its home rows), and before the list is served, so a client never gets an album that is already done.
 # Removed albums are not replaced until the next rebuild.
+#
+# Surviving rescans: album IDs can change (always with "Clear library and rescan everything", which LMS also runs
+# by itself after some upgrades; for a single album after retagging it). So next to each listed ID the plugin keeps
+# a key that doesn't change: the urlmd5 of one of the album's tracks (LMS keys play counts the same way). After a
+# rescan, and at startup, each listed album is looked up again by its key; it is rebuilt only if most of the list
+# can't be found. Keys are saved with every new list; a list saved without them (before 1.2) gets them at the first
+# start, while its IDs are still valid.
 
 use strict;
 
@@ -53,6 +60,8 @@ my $retryWhy;   # reason of a rebuild put off by a library scan
 
 sub init {
 	_indexList();
+	eval { relink('startup') };
+	$log->error("Could not check the list at startup: $@") if $@;
 	Slim::Utils::Timers::setTimer(undef, time() + STARTUP_DELAY, \&_checkRebuild);
 }
 
@@ -104,7 +113,7 @@ sub rebuild {
 		return 0;
 	}
 
-	$prefs->set('list', $ids);
+	_saveList($ids, _keysFor($ids));
 	$prefs->set('builtAt', time());
 	$prefs->set('version', ($prefs->get('version') || 0) + 1);
 	%marked = ();
@@ -349,36 +358,106 @@ sub cleanup {
 	return 0 unless %done;
 
 	main::INFOLOG && $log->is_info && $log->info('Played in full, removed from the list: ' . join(',', sort keys %done));
-	$prefs->set('list', [ grep { !$done{$_} } @{ $prefs->get('list') || [] } ]);
+	_saveList([ grep { !$done{$_} } @{ $prefs->get('list') || [] } ], $prefs->get('albumKeys') || {});
 	$prefs->set('version', ($prefs->get('version') || 0) + 1);
 	_indexList();
 	return scalar keys %done;
 }
 
-# Album IDs change with a full rescan: drop the ones that are gone, and rebuild if most of the list went.
-sub afterRescan {
-	my @list = @{ $prefs->get('list') || [] };
-	return unless @list;
+# Save the list (album IDs) with the keys of those IDs (album ID => urlmd5 of one of its tracks).
+sub _saveList {
+	my ($ids, $keys) = @_;
+	$prefs->set('list', $ids);
+	$prefs->set('albumKeys', { map { $_ => $keys->{$_} } grep { defined $keys->{$_} } @$ids });
+}
 
+# Album ID => key (the smallest urlmd5 of its audio tracks), for these albums.
+sub _keysFor {
+	my $ids = shift;
 	my $dbh = Slim::Schema->dbh;
+	my %keys;
+	for (my $i = 0; $i < @$ids; $i += CHUNK) {
+		my @chunk = @$ids[$i .. min($i + CHUNK, scalar @$ids) - 1];
+		my $rows = $dbh->selectall_arrayref('SELECT album, MIN(urlmd5) FROM tracks WHERE audio = 1 AND album IN ('
+			. join(',', map { '?' } @chunk) . ') GROUP BY album', undef, @chunk);
+		$keys{$_->[0]} = $_->[1] for @$rows;
+	}
+	return \%keys;
+}
+
+# After a rescan: find each listed album again (see the top of the file); rebuild if most of the list is gone.
+sub afterRescan {
+	relink('library rescanned');
+}
+
+# Find the listed albums by their keys, which may now belong to albums with other IDs. Albums without a key (or
+# whose key track is gone) are kept if their ID still exists, and get a new key. Returns 1 if the list changed.
+sub relink {
+	my $why = shift;
+	return 0 if Slim::Music::Import->stillScanning();   # 'rescan done' calls this again
+	my @list = @{ $prefs->get('list') || [] };
+	return 0 unless @list;
+	my %keys = %{ $prefs->get('albumKeys') || {} };
+	my $dbh = Slim::Schema->dbh;
+
+	# key => the album that has that track now
+	my @wanted = grep { defined } map { $keys{$_} } @list;
+	my %albumOf;
+	for (my $i = 0; $i < @wanted; $i += CHUNK) {
+		my @chunk = @wanted[$i .. min($i + CHUNK, scalar @wanted) - 1];
+		my $rows = $dbh->selectall_arrayref('SELECT urlmd5, album FROM tracks WHERE album IS NOT NULL AND urlmd5 IN ('
+			. join(',', map { '?' } @chunk) . ')', undef, @chunk);
+		$albumOf{$_->[0]} = $_->[1] for @$rows;
+	}
+
+	# an empty library is about to be scanned (e.g. a new database): wait for 'rescan done'
+	return 0 if !%albumOf && !$dbh->selectrow_array('SELECT 1 FROM tracks LIMIT 1');
+
+	# without a key, or its track gone: kept if the ID still exists
+	my @noKey = grep { !defined $keys{$_} || !defined $albumOf{$keys{$_}} } @list;
 	my %exists;
-	for (my $i = 0; $i < @list; $i += CHUNK) {
-		my @chunk = @list[$i .. min($i + CHUNK, scalar @list) - 1];
+	for (my $i = 0; $i < @noKey; $i += CHUNK) {
+		my @chunk = @noKey[$i .. min($i + CHUNK, scalar @noKey) - 1];
 		my $rows = $dbh->selectcol_arrayref('SELECT id FROM albums WHERE id IN (' . join(',', map { '?' } @chunk) . ')', undef, @chunk);
 		$exists{$_} = 1 for @$rows;
 	}
-	my @kept = grep { $exists{$_} } @list;
-	return if @kept == @list;
+
+	my (@kept, %newKeys, %seen);
+	my ($moved, $gone) = (0, 0);
+	foreach my $id (@list) {
+		my $key = $keys{$id};
+		my $now = defined $key && defined $albumOf{$key} ? $albumOf{$key} : ($exists{$id} ? $id : undef);
+		if (!defined $now) {
+			$gone++;
+			next;
+		}
+		$moved++ if $now != $id;
+		next if $seen{$now}++;   # two listed albums are one now
+		push @kept, $now;
+		$newKeys{$now} = $key if defined $key && defined $albumOf{$key};
+	}
 
 	if (@kept < @list / 2) {
-		rebuild('library rescanned');
-	} else {
-		main::INFOLOG && $log->is_info && $log->info(sprintf('Rescan: %d albums of the list are gone', @list - @kept));
-		$prefs->set('list', \@kept);
-		$prefs->set('version', ($prefs->get('version') || 0) + 1);
-		_indexList();
-		_signalMaterial();
+		$log->warn(sprintf('%s: %d of %d listed albums not found, building a new list', $why, @list - @kept, scalar @list));
+		rebuild($why);
+		return 1;
 	}
+
+	my $missing = grep { !defined $newKeys{$_} } @kept;
+	%newKeys = (%newKeys, %{ _keysFor([ grep { !defined $newKeys{$_} } @kept ]) }) if $missing;
+
+	if (join(',', @kept) eq join(',', @list)) {
+		# same list: only save the keys added (a list from before 1.2, or a key track gone)
+		_saveList(\@kept, \%newKeys) if $missing;
+		return 0;
+	}
+
+	$log->info(sprintf('%s: %d listed albums found under a new ID, %d gone', $why, $moved, $gone));
+	_saveList(\@kept, \%newKeys);
+	$prefs->set('version', ($prefs->get('version') || 0) + 1);
+	_indexList();
+	_signalMaterial();
+	return 1;
 }
 
 # The list as LMS "albums" query items (for these tags), in list order; with a library ID only its albums.

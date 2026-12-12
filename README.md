@@ -83,8 +83,13 @@ before the list is served to a client) the marked releases are checked: one whos
 since the list was built is removed. Material's home screen is told to refresh. This is a cleanup, not a rebuild:
 removed releases aren't replaced until the next rebuild.
 
-**Library rescans.** A full rescan gives albums new IDs. After a scan, releases that no longer exist are dropped;
-if most of the list is gone, it is rebuilt.
+**Restarts and library rescans.** The list is saved with the server's settings, so it survives restarts. A full
+rescan ("Clear library and rescan everything", which LMS also runs by itself after some upgrades) gives every
+album a new ID, and retagging gives that album one. So the plugin also remembers one track of each listed release
+(by its file, the way LMS keeps play counts), and after a scan finds each release again under its new ID: the list
+keeps its releases and order, and the rebuild timer goes on. Releases whose files are gone are dropped; if most of
+the list is gone, it is rebuilt. While a full rescan runs the library is empty, so the list shows nothing until it
+finishes.
 
 ## Settings
 

@@ -73,7 +73,7 @@ use lib "$FindBin::Bin/../RediscoverReleases/..";
 
 my $dbh = $Slim::Schema::dbh;
 my %defaults = (count => 250, months => 12, includeUnplayed => 1, minPlayedPct => 20, genres => [], partialAs => 'unplayed',
-	rebuildHours => 24, list => [], builtAt => 0, version => 0, libraryId => '', libraryMatch => 'any', minRating => 0,
+	rebuildHours => 24, list => [], albumKeys => {}, builtAt => 0, version => 0, libraryId => '', libraryMatch => 'any', minRating => 0,
 	includeUnrated => 1, dstmAlbums => 1);
 
 sub setPrefs { %TestPrefs::values = (%defaults, @_) }
@@ -314,15 +314,142 @@ subtest 'played in full is removed' => sub {
 	is(Plugins::RediscoverReleases::List::cleanup(), 0, 'marks cleared');
 };
 
-subtest 'rescan' => sub {
+subtest 'keys saved with the list' => sub {
+	my $list = build(count => 50);
+	my $keys = $TestPrefs::values{albumKeys};
+	is(scalar keys %$keys, 50, 'a key for every album');
+	my $wrong = grep { $dbh->selectrow_array('SELECT album FROM tracks WHERE urlmd5 = ?', undef, $keys->{$_}) != $_ } @$list;
+	is($wrong, 0, "each key is a track of its album");
+	Plugins::RediscoverReleases::List::markPlayed($list->[0]);
+	$dbh->do('UPDATE tracks_persistent SET lastplayed = ? WHERE urlmd5 IN (SELECT urlmd5 FROM tracks WHERE album = ?)',
+		undef, time() + 10, $list->[0]);
+	$dbh->do('INSERT INTO tracks_persistent (urlmd5, url, playcount, lastplayed, added) SELECT urlmd5, url, 1, ?, ? FROM tracks'
+		. ' WHERE album = ? AND urlmd5 NOT IN (SELECT urlmd5 FROM tracks_persistent)', undef, time() + 10, time(), $list->[0]);
+	is(Plugins::RediscoverReleases::List::cleanup(), 1, 'played album removed');
+	is_deeply([ sort keys %{ $TestPrefs::values{albumKeys} } ], [ sort @$list[1..49] ], 'its key too');
+};
+
+subtest 'rescan without ID changes' => sub {
+	my $list = build(count => 100);
+	my $version = $TestPrefs::values{version};
+	is(Plugins::RediscoverReleases::List::afterRescan(), 0, 'nothing changed');
+	is_deeply($TestPrefs::values{list}, $list, 'same list');
+	is($TestPrefs::values{version}, $version, 'version unchanged');
+};
+
+subtest 'list from before 1.2 gets keys' => sub {
+	my $list = build(count => 100);
+	my $keys = $TestPrefs::values{albumKeys};
+	$TestPrefs::values{albumKeys} = undef;
+	my $version = $TestPrefs::values{version};
+	Plugins::RediscoverReleases::List::relink('startup');
+	is_deeply($TestPrefs::values{list}, $list, 'same list');
+	is_deeply($TestPrefs::values{albumKeys}, $keys, 'keys added');
+	is($TestPrefs::values{version}, $version, 'version unchanged');
+};
+
+subtest 'rescan without keys (before 1.2)' => sub {
 	build(count => 100);
 	my @list = @{ $TestPrefs::values{list} };
+	$TestPrefs::values{albumKeys} = {};
 	$TestPrefs::values{list} = [ @list[0..69], 900000001 .. 900000030 ];
 	Plugins::RediscoverReleases::List::afterRescan();
 	is(scalar @{ $TestPrefs::values{list} }, 70, 'missing albums dropped');
+	is(scalar keys %{ $TestPrefs::values{albumKeys} }, 70, 'the others got keys');
+	$TestPrefs::values{albumKeys} = {};
 	$TestPrefs::values{list} = [ @list[0..9], 900000001 .. 900000030 ];
 	Plugins::RediscoverReleases::List::afterRescan();
 	is(scalar @{ $TestPrefs::values{list} }, 100, 'mostly gone: rebuilt');
+};
+
+# Renumber every album, as a full rescan does (new IDs from an offset); returns old ID => new ID.
+sub renumber {
+	my $offset = shift;
+	my $ids = $dbh->selectcol_arrayref('SELECT id FROM albums');
+	$dbh->do('UPDATE albums SET id = id + ?', undef, $offset);
+	$dbh->do('UPDATE tracks SET album = album + ? WHERE album IS NOT NULL', undef, $offset);
+	$dbh->do('UPDATE library_album SET album = album + ?', undef, $offset)
+		if $dbh->selectrow_array(q{SELECT 1 FROM sqlite_master WHERE name = 'library_album'});
+	return { map { $_ => $_ + $offset } @$ids };
+}
+
+subtest 'full rescan: the list keeps its order under new IDs' => sub {
+	my $list = build(count => 250);
+	my $builtAt = $TestPrefs::values{builtAt};
+	my $version = $TestPrefs::values{version};
+	my $map = renumber(1000000);
+	is(Plugins::RediscoverReleases::List::afterRescan(), 1, 'list changed');
+	is_deeply($TestPrefs::values{list}, [ map { $map->{$_} } @$list ], 'same albums, same order, new IDs');
+	is($TestPrefs::values{builtAt}, $builtAt, 'not rebuilt');
+	is($TestPrefs::values{version}, $version + 1, 'version bumped');
+	is_deeply([ sort { $a <=> $b } keys %{ $TestPrefs::values{albumKeys} } ], [ sort { $a <=> $b } @{ $TestPrefs::values{list} } ], 'keys follow the new IDs');
+	my %listed = map { $_ => 1 } @{ $TestPrefs::values{list} };
+	Plugins::RediscoverReleases::List::markPlayed($TestPrefs::values{list}->[0]);
+	ok(scalar(grep { $_->[2] == \&Plugins::RediscoverReleases::List::_cleanupTimer } @Slim::Utils::Timers::timers), 'plays of the new IDs are noticed');
+	renumber(-1000000);
+};
+
+subtest 'IDs reused by other albums (new database)' => sub {
+	my $list = build(count => 100);
+	# swap the IDs of the listed albums with those of other albums
+	my %listed = map { $_ => 1 } @$list;
+	my @others = grep { !$listed{$_} } @{ $dbh->selectcol_arrayref('SELECT id FROM albums ORDER BY id') };
+	my %swap;
+	@swap{@$list} = @others[0..99];
+	$dbh->do('UPDATE tracks SET album = -album WHERE album IN (' . join(',', @$list, @others[0..99]) . ')');
+	foreach my $id (@$list) {
+		$dbh->do('UPDATE tracks SET album = ? WHERE album = ?', undef, $swap{$id}, -$id);
+		$dbh->do('UPDATE tracks SET album = ? WHERE album = ?', undef, $id, -$swap{$id});
+	}
+	Plugins::RediscoverReleases::List::afterRescan();
+	is_deeply($TestPrefs::values{list}, [ map { $swap{$_} } @$list ], 'found by key, not by the reused IDs');
+	foreach my $id (@$list) {   # swap back
+		$dbh->do('UPDATE tracks SET album = -album WHERE album IN (?, ?)', undef, $id, $swap{$id});
+		$dbh->do('UPDATE tracks SET album = ? WHERE album = ?', undef, $swap{$id}, -$id);
+		$dbh->do('UPDATE tracks SET album = ? WHERE album = ?', undef, $id, -$swap{$id});
+	}
+};
+
+subtest 'retagged album and lost key track' => sub {
+	my $list = build(count => 100);
+	my ($a, $b) = grep { $all->{$_}->[0] >= 2 } @$list;
+	my $keys = $TestPrefs::values{albumKeys};
+	# $a retagged: its tracks moved to a new album ID
+	$dbh->do('INSERT INTO albums (id, title) VALUES (900000500, ?)', undef, 'retagged');
+	$dbh->do('UPDATE tracks SET album = 900000500 WHERE album = ?', undef, $a);
+	# $b: the key track deleted, the album still there
+	my ($url) = $dbh->selectrow_array('SELECT url FROM tracks WHERE urlmd5 = ?', undef, $keys->{$b});
+	$dbh->do('UPDATE tracks SET urlmd5 = ? WHERE urlmd5 = ?', undef, 'x' x 32, $keys->{$b});
+	Plugins::RediscoverReleases::List::afterRescan();
+	my @now = @{ $TestPrefs::values{list} };
+	is(scalar @now, 100, 'still 100 albums');
+	is($now[ (grep { $list->[$_] == $a } 0..99)[0] ], 900000500, 'retagged album at its place under the new ID');
+	ok((grep { $_ == $b } @now), 'album that lost its key track kept');
+	isnt($TestPrefs::values{albumKeys}->{$b}, $keys->{$b}, 'and got a new key');
+	$dbh->do('UPDATE tracks SET urlmd5 = ? WHERE urlmd5 = ?', undef, $keys->{$b}, 'x' x 32);
+	$dbh->do('UPDATE tracks SET album = ? WHERE album = 900000500', undef, $a);
+	$dbh->do('DELETE FROM albums WHERE id = 900000500');
+};
+
+subtest 'empty library: wait for the scan' => sub {
+	my $list = build(count => 50);
+	$dbh->begin_work;
+	$dbh->do('DELETE FROM tracks');
+	is(Plugins::RediscoverReleases::List::relink('startup'), 0, 'nothing done');
+	is_deeply($TestPrefs::values{list}, $list, 'list kept');
+	$dbh->rollback;
+};
+
+subtest 'scan running: nothing done' => sub {
+	my $list = build(count => 50);
+	renumber(1000000);
+	{
+		no warnings 'redefine';
+		local *Slim::Music::Import::stillScanning = sub { 1 };
+		is(Plugins::RediscoverReleases::List::relink('startup'), 0, 'skipped');
+	}
+	is_deeply($TestPrefs::values{list}, $list, 'list untouched');
+	renumber(-1000000);
 };
 
 subtest 'text is decoded' => sub {
